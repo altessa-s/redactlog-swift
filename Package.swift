@@ -28,7 +28,8 @@ let package = Package(
         .target(
             name: "RedactLog",
             dependencies: [.product(name: "Crypto", package: "swift-crypto")],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            swiftSettings: [.swiftLanguageMode(.v6)],
+            linkerSettings: [.linkedLibrary("Pathcch", .when(platforms: [.windows]))]
         ),
         .testTarget(
             name: "RedactLogTests",

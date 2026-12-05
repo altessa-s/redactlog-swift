@@ -12,6 +12,6 @@ public struct PlainTextFormat: LogFormatting {
 
     public func format(_ entry: LogEntry) -> String {
         let stamp = entry.date.formatted(.iso8601.timeSeparator(.colon))
-        return "\(stamp) [\(entry.level)] \(entry.category.rawValue): \(entry.text)"
+        return "\(stamp) [\(entry.level)] \(LogEntry.oneLine(entry.category.rawValue)): \(entry.text)"
     }
 }

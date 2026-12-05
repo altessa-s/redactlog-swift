@@ -55,7 +55,10 @@ public struct LogMessage: ExpressibleByStringInterpolation, Sendable {
         var segments: [Segment] = []
 
         public init(literalCapacity: Int, interpolationCount: Int) {
-            segments.reserveCapacity(interpolationCount * 2 + 1)
+            // This public hint can be arbitrarily large. Let unusual messages grow on demand.
+            if (0...1024).contains(interpolationCount) {
+                segments.reserveCapacity(interpolationCount * 2 + 1)
+            }
         }
 
         /// The text of the message itself — ours, written in the source, and
@@ -67,7 +70,7 @@ public struct LogMessage: ExpressibleByStringInterpolation, Sendable {
         /// A value nobody classified. See the note above the type: this is
         /// where the old `<private>` default went.
         public mutating func appendInterpolation(_ value: some CustomStringConvertible) {
-            segments.append(Segment(text: value.description, tag: .redacted))
+            appendInterpolation(value, .redacted)
         }
 
         /// A value with a say in what happens to it.
@@ -75,14 +78,18 @@ public struct LogMessage: ExpressibleByStringInterpolation, Sendable {
             _ value: some CustomStringConvertible,
             _ tag: Tag
         ) {
-            segments.append(Segment(text: value.description, tag: tag))
+            segments.append(Segment(text: tag == .redacted ? "" : value.description, tag: tag))
         }
     }
 
     /// The finished line. The one place a secret meets its masker, and the one
     /// moment at which it does.
     public func rendered(with masker: any SecretMasking) -> String {
-        segments.map { Self.render(text: $0.text, tag: $0.tag, with: masker) }.joined()
+        var result = ""
+        for segment in segments {
+            result += Self.render(text: segment.text, tag: segment.tag, with: masker)
+        }
+        return result
     }
 
     /// What a tag means, in one place. A value under a metadata key is exactly
