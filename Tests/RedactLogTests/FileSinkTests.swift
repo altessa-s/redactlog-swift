@@ -4,7 +4,6 @@
 
 import Foundation
 @testable import RedactLog
-import Synchronization
 import Testing
 
 // Over a temporary directory, the way the index store's tests run over a
@@ -187,32 +186,6 @@ func noArchivesMeansNoArchives() async throws {
     #expect(!text.contains(" 1"))
 }
 
-// The sink never makes its caller wait, so something has to give when lines
-// arrive faster than the disk takes them. It is lines rather than memory —
-// and the count of what was lost is itself a line, because a file that
-// quietly holds less than it was given answers the wrong question later.
-
-@Test("A full queue drops the oldest waiting lines and counts them")
-func afullQueueCountsWhatItLost() {
-    // Nothing consumes this stream, so the queue fills and stays full: what
-    // is being checked is the arithmetic of the loss, not the disk.
-    let queue = LogQueue(bufferedLines: 2)
-    #expect(queue.pendingDrops == nil)
-
-    for number in 1...5 {
-        queue.send(.entry(LogEntry(level: .info, category: .sync, message: "line \(number)", date: Date())))
-    }
-
-    // Two fitted, three did not.
-    #expect(queue.pendingDrops == 3)
-    // Reporting subtracts only what was reported: more may be lost between
-    // reading the count and writing the line that names it.
-    queue.forgetDrops(2)
-    #expect(queue.pendingDrops == 1)
-    queue.forgetDrops(99)
-    #expect(queue.pendingDrops == nil)
-}
-
 @Test("What was lost is said in the file, in lines and not in silence")
 func theLossHasWords() {
     #expect(FileSink.dropMarker(17).message.contains("17"))
@@ -223,31 +196,13 @@ func theLossHasWords() {
     #expect(FileSink.failureMarker(1).category == .redactlog)
 }
 
-// A flush is a wait on a barrier that travels with the lines. The one way the
-// barrier can fail to arrive is to be pushed out of a full queue — and then it
-// has to be answered anyway, or the process flushing at exit never exits.
-@Test("A barrier pushed out of a full queue is answered, and is not a lost line")
-func aDroppedBarrierStillAnswers() {
-    let queue = LogQueue(bufferedLines: 1)
-    let answered = Mutex(false)
-
-    queue.send(.barrier { answered.withLock { $0 = true } })
-    #expect(!answered.withLock { $0 }, "answered before anything pushed it out")
-    // The line takes the only slot; the barrier is what falls out.
-    queue.send(.entry(LogEntry(level: .info, category: .sync, message: "storm", date: Date())))
-
-    #expect(answered.withLock { $0 }, "a dropped barrier was never answered — a flush here would hang")
-    #expect(queue.pendingDrops == nil, "a barrier is not a line the file was supposed to hold")
-}
-
 @Test("A flush under a storm comes back")
 func flushSurvivesAStorm() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let sink = FileSink(directory: directory, name: "test.log", bufferedLines: 8, minimum: .debug)
 
-    // More than the queue holds, on both sides of a flush, so that whatever
-    // the consumer's pace, a barrier is somewhere in a queue being overrun.
+    // Overflow the queue on both sides of the flush.
     for number in 1...500 {
         sink.write(LogEntry(level: .info, category: .sync, message: "line \(number)", date: Date()))
     }
@@ -262,8 +217,6 @@ func flushSurvivesAStorm() async throws {
     #expect(text.contains("line 1000"))
 }
 
-// Windows cannot express "the disk refused" through Foundation.
-#if !os(Windows)
 @Test("Lines the disk refused are counted, and said once the disk takes lines again")
 func writeFailuresAreReported() async throws {
     let directory = try temporaryDirectory()
@@ -379,4 +332,3 @@ func theThresholdIsTheSinksOwn() async throws {
     #expect(lines.count == 1)
     #expect(lines[0].hasSuffix("kept"))
 }
-#endif

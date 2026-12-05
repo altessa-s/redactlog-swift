@@ -61,13 +61,10 @@ public struct LogChannel: Sendable {
         _ message: () -> LogMessage,
         _ metadata: () -> [String: LogValue]
     ) {
-        // Asked twice rather than collected once: `accepts` is a comparison,
-        // and an array of the sinks that said yes is an allocation on every
-        // line — including the lines that are then thrown away. At the line
-        // volumes this handles the two approaches cost the same; this one
-        // stays because one fewer allocation and one fewer local is simpler,
-        // not because it is faster.
-        guard sinks.contains(where: { $0.accepts(level, in: category) }) else { return }
+        // A sink can sample or change its threshold between calls.
+        let recipients = sinks.filter { $0.accepts(level, in: category) }
+        guard !recipients.isEmpty else { return }
+
         let entry = LogEntry(
             level: level,
             category: category,
@@ -75,6 +72,6 @@ public struct LogChannel: Sendable {
             metadata: metadata().mapValues { $0.rendered(with: masker) },
             date: Date()
         )
-        for sink in sinks where sink.accepts(level, in: category) { sink.write(entry) }
+        for sink in recipients { sink.write(entry) }
     }
 }

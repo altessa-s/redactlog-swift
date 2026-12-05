@@ -93,12 +93,13 @@ public final class CollapsingSink: LogSink {
     }
 
     public func flush() async {
-        let summary = pending.withLock { current -> LogEntry? in
-            let summary = current.flatMap { $0.summary(at: now()) }
+        let run = pending.withLock { current in
+            let run = current
             current = nil
-            return summary
+            return run
         }
-        if let summary { inner.write(summary) }
+        // The host's clock may itself log. Call it after releasing the run's lock.
+        if let summary = run?.summary(at: now()) { inner.write(summary) }
         await inner.flush()
     }
 
@@ -144,20 +145,15 @@ public final class CollapsingSink: LogSink {
 
     /// A span to a tenth of a second, spelled with a point.
     ///
-    /// Not `String(format: "%.1f", span)`: that spells the number the way the
-    /// machine's locale does, and on a German machine the summary read
-    /// `20,0s` — the same span in two spellings, depending on whose machine
-    /// wrote the file. A log is parsed by tools before it is read by people,
-    /// and a tool that reads `20.0` does not read `20,0`. So the tenths are
-    /// worked out by hand and no locale is consulted at all.
-    ///
-    /// A span is the gap between two dates this sink itself took, so it is
-    /// finite and it is not negative — except on a clock that was set back
-    /// between them. That is not a span worth spelling, so anything under
-    /// zero, and anything that is not a number, reads as no time at all.
+    /// Integer tenths keep summaries readable by tools in every locale. When
+    /// the rounded tenths exceed the integer range, the nil locale gives
+    /// Foundation's fixed-point formatter the same decimal point.
+    /// Non-finite spans and backward clock adjustments read as zero.
     static func seconds(_ span: TimeInterval) -> String {
         guard span.isFinite, span > 0 else { return "0.0s" }
-        let tenths = Int((span * 10).rounded())
+        guard let tenths = Int(exactly: (span * 10).rounded()) else {
+            return String(format: "%.1fs", locale: nil, span)
+        }
         return "\(tenths / 10).\(tenths % 10)s"
     }
 }

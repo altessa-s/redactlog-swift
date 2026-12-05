@@ -46,8 +46,8 @@ public struct LogRotation: Sendable {
         /// and the reason `maxArchives` is not a hundred.
         case numbered
         /// `<name>_20260827T150501Z_1f3c.log` — the moment it was put aside,
-        /// and four characters of a UUID so that two rotations in the same
-        /// second cannot collide. Renames nothing, and the archives sort by
+        /// and a four-digit hexadecimal counter for rotations within a
+        /// second. Renames nothing, and the archives sort by
         /// name into the order they happened.
         case timestamped
     }

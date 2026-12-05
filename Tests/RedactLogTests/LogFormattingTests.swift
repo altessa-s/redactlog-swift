@@ -114,3 +114,30 @@ func sinksHonourTheirFormat() async throws {
     )
     #expect(parsed["message"] as? String == "root written")
 }
+
+@Test("Category and Unicode line breaks stay on one text line")
+func textFieldsStayOnOneLine() {
+    let entry = LogEntry(
+        level: .info, category: LogCategory(rawValue: "a\nb"), message: "a\u{85}b",
+        metadata: ["x\u{2028}y": "x\u{2029}y"], date: Date()
+    )
+    #expect(PlainTextFormat().format(entry).hasSuffix(#"a\nb: a\u{85}b {x\u{2028}y=x\u{2029}y}"#))
+}
+
+#if canImport(Darwin)
+@Test("The console writes every byte supplied by a formatter")
+func consoleWritesEmbeddedNUL() throws {
+    struct Raw: LogFormatting {
+        func format(_ entry: LogEntry) -> String { entry.message }
+    }
+
+    let stream = try #require(tmpfile())
+    defer { fclose(stream) }
+    ConsoleSink(format: Raw()).write(entry(message: "before\0after"), to: stream)
+
+    rewind(stream)
+    var bytes = [UInt8](repeating: 0, count: 32)
+    let count = fread(&bytes, 1, bytes.count, stream)
+    #expect(Array(bytes.prefix(count)) == Array("before\0after\n".utf8))
+}
+#endif

@@ -18,7 +18,7 @@ public struct LogValue: Sendable, ExpressibleByStringLiteral {
     let tag: LogMessage.Tag
 
     public init(_ value: some CustomStringConvertible, _ tag: LogMessage.Tag = .redacted) {
-        text = value.description
+        text = tag == .redacted ? "" : value.description
         self.tag = tag
     }
 

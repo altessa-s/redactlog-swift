@@ -17,7 +17,7 @@ extension LogChannel {
         do {
             return try body()
         } catch {
-            self.error("\(what, .public): \(Self.summary(of: error), .public)")
+            note(error, during: what)
             return nil
         }
     }
@@ -33,7 +33,7 @@ extension LogChannel {
         do {
             return try await body()
         } catch {
-            self.error("\(what, .public): \(Self.summary(of: error), .public)")
+            note(error, during: what)
             return nil
         }
     }
@@ -45,7 +45,7 @@ extension LogChannel {
         do {
             return try body()
         } catch {
-            self.error("\(what, .public): \(Self.summary(of: error), .public)")
+            note(error, during: what)
             return nil
         }
     }
@@ -58,9 +58,13 @@ extension LogChannel {
         do {
             return try await body()
         } catch {
-            self.error("\(what, .public): \(Self.summary(of: error), .public)")
+            note(error, during: what)
             return nil
         }
+    }
+
+    private func note(_ error: any Error, during what: String) {
+        self.error("\(what, .public): \(Self.summary(of: error), .public)")
     }
 
     /// What may be said about an error in a line tagged `.public`.

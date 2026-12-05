@@ -314,3 +314,55 @@ func notingDoesNotPrintAnErrorsUserInfo() {
     #expect(sink.messages == ["document not read: NSCocoaErrorDomain 4", "root not fetched: NSURLErrorDomain -1000"])
     #expect(!sink.text.contains("Diary") && !sink.text.contains("secret"))
 }
+
+@Test("Every destination decides once, before delivery")
+func sinkAcceptanceIsASnapshot() {
+    final class Once: LogSink {
+        let asked = Mutex(0)
+        let written = Mutex(0)
+
+        func accepts(_ level: LogLevel, in category: LogCategory) -> Bool {
+            asked.withLock { count in
+                count += 1
+                return count == 1
+            }
+        }
+
+        func write(_ entry: LogEntry) {
+            written.withLock { $0 += 1 }
+        }
+    }
+
+    let first = Once()
+    let second = Once()
+    let channel = LogChannel(category: .sync, sinks: [first, second], masker: DigestMasker())
+    channel.info("once")
+    #expect(first.asked.withLock { $0 } == 1)
+    #expect(first.written.withLock { $0 } == 1)
+    #expect(second.written.withLock { $0 } == 1)
+}
+
+@Test("A capacity hint does not limit which messages can be rendered")
+func extremeInterpolationHint() {
+    var builder = LogMessage.StringInterpolation(literalCapacity: 0, interpolationCount: .max)
+    builder.appendLiteral("one")
+    #expect(LogMessage(stringInterpolation: builder).rendered(with: DigestMasker()) == "one")
+}
+
+@Test("Redacted values never need a description")
+func redactionSkipsDescription() {
+    final class Value: CustomStringConvertible {
+        let calls = Mutex(0)
+        var description: String {
+            calls.withLock { $0 += 1 }
+            return "private"
+        }
+    }
+
+    let value = Value()
+    let message: LogMessage = "\(value) \(value, .redacted)"
+    let masker = DigestMasker()
+    #expect(message.rendered(with: masker) == "<redacted> <redacted>")
+    #expect(LogValue(value).rendered(with: masker) == "<redacted>")
+    #expect(value.calls.withLock { $0 } == 0)
+}

@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import Dispatch
 import Foundation
 @testable import RedactLog
 import Synchronization
@@ -145,8 +146,7 @@ func acceptsIsDelegated() {
     #expect(sink.accepts(.info, in: .sync))
 }
 
-// The span goes into a file that tools parse, and `String(format:)` spells a
-// number the way the machine's locale does.
+// Tools parsing the log expect a decimal point even when the host uses a comma.
 @Test("The span is spelled with a point on a machine whose locale writes a comma")
 func theSpanIgnoresTheLocale() {
     // What the locale-dependent spelling gives on a German machine, so that
@@ -159,4 +159,42 @@ func theSpanIgnoresTheLocale() {
     #expect(CollapsingSink.seconds(61.26) == "61.3s")
     #expect(CollapsingSink.seconds(-1.5) == "0.0s")
     #expect(CollapsingSink.seconds(.nan) == "0.0s")
+}
+
+@Test("The clock can log while a pending run is being flushed")
+func flushAllowsClockToLog() async {
+    let callback = Mutex<(@Sendable () -> Void)?>(nil)
+    let inner = Recorder()
+    let sink = CollapsingSink(inner) {
+        let action = callback.withLock {
+            let action = $0
+            $0 = nil
+            return action
+        }
+        action?()
+        return Date(timeIntervalSince1970: 0)
+    }
+    sink.write(line("repeat"))
+    sink.write(line("repeat"))
+
+    // The deadline lets a lock regression fail the assertion and release the worker.
+    callback.withLock { action in
+        action = {
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                sink.write(line("clock"))
+                done.signal()
+            }
+            #expect(done.wait(timeout: .now() + 2) == .success)
+        }
+    }
+    await sink.flush()
+
+    #expect(inner.messages.contains("clock"))
+    #expect(inner.messages.contains("… previous line repeated 1 more times over 0.0s"))
+}
+
+@Test("Large finite spans keep their whole seconds")
+func largeSpan() {
+    #expect(CollapsingSink.seconds(1e20) == "100000000000000000000.0s")
 }

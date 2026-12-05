@@ -54,7 +54,7 @@ public struct LogEntry: Sendable {
     }
 
     static func oneLine(_ text: String) -> String {
-        guard text.unicodeScalars.contains(where: { $0.value < 0x20 && $0 != "\t" }) else {
+        guard text.unicodeScalars.contains(where: needsEscaping) else {
             return text
         }
         var out = ""
@@ -64,12 +64,20 @@ public struct LogEntry: Sendable {
             case "\n": out += "\\n"
             case "\r": out += "\\r"
             case "\t": out.unicodeScalars.append(scalar)
-            case _ where scalar.value < 0x20:
+            case _ where needsEscaping(scalar):
                 out += "\\u{" + String(scalar.value, radix: 16, uppercase: false) + "}"
             default: out.unicodeScalars.append(scalar)
             }
         }
         return out
+    }
+
+    private static func needsEscaping(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x09: false
+        case 0..<0x20, 0x85, 0x2028, 0x2029: true
+        default: false
+        }
     }
 }
 

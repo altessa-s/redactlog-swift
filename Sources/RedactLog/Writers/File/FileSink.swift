@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 import Foundation
-import Synchronization
 
 /// Lines to a file, for the run nobody was watching.
 ///
@@ -53,42 +52,36 @@ public struct FileSink: LogSink {
     ) {
         self.minimum = minimum
         queue = LogQueue(bufferedLines: bufferedLines)
-        let writer = RotatingFile(
-            current: directory.appending(path: name),
-            rotation: rotation,
-            format: format
-        )
         // One consumer, so the file is written by one thing in one order —
         // and formatted there too, off the caller's thread.
         let items = queue.items
+        let progress = queue.progress
         Task.detached(priority: .utility) {
+            let writer = RotatingFile(
+                current: directory.appending(path: name),
+                rotation: rotation,
+                format: format
+            )
+            var previous: UInt64 = 0
             for await item in items {
-                switch item {
-                case .entry(let entry): await writer.append(entry)
-                case .barrier(let done): done()
+                // Missing sequence numbers were evicted while this writer was busy.
+                let lost = item.dropped(after: previous)
+                writer.reportDrops(lost)
+                if lost > 0 {
+                    progress.complete(through: item.sequence - 1)
                 }
+                writer.append(item.entry)
+                progress.complete(through: item.sequence)
+                previous = item.sequence
             }
         }
     }
 
-    /// Wait until everything handed over so far is on disk.
-    ///
-    /// The waiting is done **in the stream**, not on the writer. Asking the
-    /// actor directly looks equivalent and is not: the lines reach it from the
-    /// consumer task, so a `settle()` enqueued from here can be answered
-    /// before the consumer has delivered a single one of them — the file can
-    /// come back empty, and only by luck in a live run, which is the worst way
-    /// for a race to introduce itself.
-    ///
-    /// A barrier travels with the lines instead: the consumer takes items in
-    /// order, so by the time it reaches this one everything ahead of it has
-    /// been written. The stream is not finished — a process that flushes
-    /// mid-run must not go silent afterwards. And a barrier the queue had to
-    /// drop to make room is answered by the queue itself, so this never waits
-    /// on a line that is no longer coming.
+    /// Wait until the writer has processed every entry accepted before this call,
+    /// including any entry already being formatted. Later entries can still be queued.
     public func flush() async {
         await withCheckedContinuation { continuation in
-            queue.send(.barrier { continuation.resume() })
+            queue.whenDrained { continuation.resume() }
         }
     }
 
@@ -97,15 +90,7 @@ public struct FileSink: LogSink {
     }
 
     public func write(_ entry: LogEntry) {
-        // What was lost while the disk was behind, said before the line that
-        // finally got through. Reported here rather than by the writer,
-        // because here is where it is known — and reported at all, because a
-        // log that quietly holds less than it was given is a log that answers
-        // the wrong question later.
-        if let lost = queue.pendingDrops, queue.send(.entry(Self.dropMarker(lost))) {
-            queue.forgetDrops(lost)
-        }
-        queue.send(.entry(entry))
+        queue.send(entry)
     }
 
     /// What the sink has to say about its own losses, as an entry and not as
@@ -121,7 +106,7 @@ public struct FileSink: LogSink {
     ///
     /// A notice: the process is behind, which a reader should know and
     /// nothing has failed.
-    static func dropMarker(_ count: Int) -> LogEntry {
+    static func dropMarker(_ count: UInt64) -> LogEntry {
         LogEntry(
             level: .notice,
             category: .redactlog,
@@ -144,26 +129,36 @@ public struct FileSink: LogSink {
 
 /// The file itself, and the one thing that may touch it.
 ///
-/// An actor because a file handle and a byte count are state, and the lines
-/// arrive from a stream that is fed by every isolation in the product. What it
-/// does with them is deliberately dull: append, and when the file is large
-/// enough, put it aside under the name the policy asks for.
-private actor RotatingFile {
+/// The stream consumer owns the handle and byte count for its entire lifetime.
+private final class RotatingFile {
     private let current: URL
     private let rotation: LogRotation
     private let format: any LogFormatting
     private var handle: FileHandle?
-    private var written: Int = 0
+    private var written: UInt64 = 0
     /// Lines the disk refused and the file does not hold. Said in the file
     /// the moment it takes a line again, the way the queue's losses are: the
     /// two are the same fact to a reader — the file has less than it was
     /// given — and a full disk is the more likely cause of the two.
     private var unwritten: Int = 0
+    private var unreportedDrops: UInt64 = 0
 
     init(current: URL, rotation: LogRotation, format: any LogFormatting) {
+        #if os(Windows)
+        self.current = LogFile.windowsFileURL(current)
+        #else
         self.current = current
+        #endif
         self.rotation = rotation
         self.format = format
+    }
+
+    func reportDrops(_ lost: UInt64) {
+        unreportedDrops += lost
+        // The disk can refuse the loss notice too. Keep its count until it is written.
+        if unreportedDrops > 0, put(format.format(FileSink.dropMarker(unreportedDrops))) {
+            unreportedDrops = 0
+        }
     }
 
     /// Formatted here, on the writer's time, and the marker for what the disk
@@ -178,132 +173,132 @@ private actor RotatingFile {
         }
     }
 
-    /// One line onto the disk. `false` when it did not get there.
-    ///
-    /// `try?` throughout, and deliberately: a log that throws its way up into
-    /// the work — or worse, into a request something else is blocked on —
-    /// would be a fault caused by the reporting of faults. What it does
-    /// instead is answer, so the loss can be counted.
     private func put(_ line: String) -> Bool {
         let data = Data((line + "\n").utf8)
-        // Opening an existing log establishes its size before rotation is decided.
-        guard open() != nil else { return false }
-        if written + data.count > rotation.maxFileSize, written > 0 { rotate() }
-        guard let handle = open() else { return false }
-        guard (try? handle.write(contentsOf: data)) != nil else { return false }
-        written += data.count
-        return true
+        let limit = UInt64(max(rotation.maxFileSize, 0))
+
+        do {
+            var output = try open()
+            if written > 0, written > limit || UInt64(data.count) > limit - written {
+                try output.close()
+                handle = nil
+                try rotate()
+                output = try open()
+            }
+
+            try output.write(contentsOf: data)
+            written += UInt64(data.count)
+            return true
+        } catch {
+            // A short write can change the offset even though the operation failed.
+            handle = nil
+            return false
+        }
     }
 
-    private func open() -> FileHandle? {
+    private func open() throws -> FileHandle {
         if let handle { return handle }
-        let manager = FileManager.default
-        try? manager.createDirectory(
-            at: current.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        if !manager.fileExists(atPath: current.path) {
-            manager.createFile(atPath: current.path, contents: nil)
-        }
-        guard let opened = try? FileHandle(forWritingTo: current) else { return nil }
-        // Once, here, and not on every line: a handle opened for writing
-        // starts at the beginning of the file, and this actor only ever
-        // appends. The offset it hands back is of no use — discarded
-        // explicitly, because `try?` on a value makes an optional nobody
-        // reads and the compiler is right to say so.
-        _ = try? opened.seekToEnd()
+        #if os(Windows)
+        try LogFile.createDirectory(directory)
+        #else
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        #endif
+
+        let (opened, size) = try LogFile.openForAppending(current)
+        written = size
         handle = opened
-        written = (try? current.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return opened
     }
 
-    private func rotate() {
-        try? handle?.close()
-        handle = nil
-        written = 0
+    private var directory: URL { current.deletingLastPathComponent() }
+
+    private func rotate() throws {
         guard rotation.maxArchives > 0 else {
-            // Nothing is kept: the file that grew is the file that goes.
-            try? FileManager.default.removeItem(at: current)
+            try LogFile.remove(current)
             return
         }
+
         switch rotation.naming {
-        case .numbered: rotateByNumber()
-        case .timestamped: rotateByTime()
+        case .numbered: try rotateByNumber()
+        case .timestamped: try rotateByTime()
         }
     }
 
-    /// `.1` is the most recent, and every archive shifts up by one. The oldest
-    /// is removed before the shift rather than after: moving onto a name that
-    /// still exists fails, and a failed rotation would leave the current file
-    /// in place to grow past its limit for ever.
-    private func rotateByNumber() {
+    private func rotateByNumber() throws {
+        let prefix = current.lastPathComponent + "."
         let manager = FileManager.default
-        let numbered = { (index: Int) in
-            self.current.deletingLastPathComponent()
-                .appending(path: "\(self.current.lastPathComponent).\(index)")
+
+        // Inspect all occupied slots first. A blocked rename must not consume older archives on every retry.
+        let slots: AnySequence<Int>
+        if rotation.maxArchives > 32, let names = try? manager.contentsOfDirectory(atPath: directory.path) {
+            // Collect candidate suffixes once. Lookup below matches the prefix using the volume's own case rules.
+            let candidates = Set(names.lazy.compactMap { name -> Int? in
+                guard let dot = name.lastIndex(of: ".") else { return nil }
+                let suffix = name[name.index(after: dot)...]
+                guard let index = Int(suffix), index > 0, index <= self.rotation.maxArchives, String(index) == suffix else { return nil }
+                return index
+            })
+            slots = AnySequence(candidates)
+        } else {
+            // A write-only directory permits lookup by known name.
+            slots = AnySequence(1...rotation.maxArchives)
         }
-        try? manager.removeItem(at: numbered(rotation.maxArchives))
-        for index in stride(from: rotation.maxArchives - 1, through: 1, by: -1) {
-            try? manager.moveItem(at: numbered(index), to: numbered(index + 1))
+
+        let occupied = try slots.filter { index in
+            let file = directory.appending(path: prefix + String(index))
+            guard let regular = try LogFile.isRegular(file) else { return false }
+            guard regular else { throw CocoaError(.fileWriteFileExists) }
+            return true
         }
-        try? manager.moveItem(at: current, to: numbered(1))
-    }
 
-    /// The moment it was put aside, in the name. Renames nothing, so the cost
-    /// does not grow with the number kept — and the archives sort by name into
-    /// the order they happened, which is what somebody reading them wants.
-    private func rotateByTime() {
-        let manager = FileManager.default
-        try? manager.moveItem(at: current, to: stampedName())
-        // What is now past the limit, oldest first. The names sort
-        // chronologically by construction, so this needs no dates off disk.
-        let archives = existingArchives().sorted { $0.lastPathComponent < $1.lastPathComponent }
-        for stale in archives.dropLast(rotation.maxArchives) {
-            try? manager.removeItem(at: stale)
+        for index in occupied.sorted(by: >) {
+            let file = directory.appending(path: prefix + String(index))
+            if index == rotation.maxArchives {
+                try LogFile.remove(file)
+            } else {
+                try manager.moveItem(at: file, to: directory.appending(path: prefix + String(index + 1)))
+            }
         }
+        try manager.moveItem(at: current, to: directory.appending(path: prefix + "1"))
     }
 
-    private func stampedName() -> URL {
-        let stamp = Date().formatted(.iso8601)
-            .replacingOccurrences(of: "-", with: "")
-            .replacingOccurrences(of: ":", with: "")
-        // Four characters of a UUID, so two rotations inside one second cannot
-        // land on the same name.
-        let unique = UUID().uuidString.prefix(4).lowercased()
-        let name = base.isEmpty ? "log" : base
-        let suffix = fileExtension.isEmpty ? "" : ".\(fileExtension)"
-        return current.deletingLastPathComponent()
-            .appending(path: "\(name)_\(stamp)_\(unique)\(suffix)")
-    }
+    private static let stampStyle = Date.ISO8601FormatStyle().dateSeparator(.omitted).timeSeparator(.omitted)
 
-    /// The files this sink has put aside, and nothing else in the directory:
-    /// a log directory may hold another sink's files, and a prune that swept
-    /// them would be a bug nobody sees until the other log is missing. So the
-    /// whole shape of the name is checked, not its prefix — `app_notes.log`
-    /// beside `app.log` is somebody else's, and `app_20260827T150501Z_1f3c.log`
-    /// is ours.
-    private func existingArchives() -> [URL] {
-        let directory = current.deletingLastPathComponent()
-        let found = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil
-        )) ?? []
-        let name = base.isEmpty ? "log" : base
-        let suffix = fileExtension.isEmpty ? "" : ".\(fileExtension)"
-        return found.filter { url in
-            var middle = Substring(url.lastPathComponent)
-            guard url.lastPathComponent != current.lastPathComponent,
-                  middle.hasPrefix("\(name)_"), middle.hasSuffix(suffix)
-            else { return false }
-            middle = middle.dropFirst(name.count + 1).dropLast(suffix.count)
-            return middle.wholeMatch(of: /\d{8}T\d{6}Z_[0-9a-f]{4}/) != nil
+    private func rotateByTime() throws {
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let filename = current.lastPathComponent as NSString
+        let base = filename.deletingPathExtension
+        let prefix = (base.isEmpty ? "log" : base) + "_"
+        let suffix = filename.pathExtension.isEmpty ? "" : "." + filename.pathExtension
+        let archives = try files.compactMap { file -> (String, URL)? in
+            let name = file.lastPathComponent
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return nil }
+            let stamp = name.dropFirst(prefix.count).dropLast(suffix.count)
+            let second = String(stamp.prefix(16))
+            guard stamp.wholeMatch(of: /[0-9]{8}T[0-9]{6}Z_[0-9a-f]{4}/) != nil,
+                  let date = try? Self.stampStyle.parse(second), date.formatted(Self.stampStyle) == second,
+                  try LogFile.isRegular(file) == true else { return nil }
+            return (String(stamp), file)
+        }.sorted { $0.0 < $1.0 }
+
+        let next = try nextStamp(after: archives.last?.0)
+        try FileManager.default.moveItem(at: current, to: directory.appending(path: prefix + next + suffix))
+        // The rotation has succeeded. A locked archive can be pruned on a later rotation.
+        for (_, file) in archives.dropLast(rotation.maxArchives - 1) {
+            try? LogFile.remove(file)
         }
     }
 
-    private var base: String {
-        (current.lastPathComponent as NSString).deletingPathExtension
-    }
+    private func nextStamp(after previous: String?) throws -> String {
+        let style = Self.stampStyle
+        let stamp = Date().formatted(style)
+        guard let previous, previous >= stamp else { return stamp + "_0000" }
 
-    private var fileExtension: String {
-        (current.lastPathComponent as NSString).pathExtension
+        // Continue the on-disk sequence across restarts and backward clock adjustments.
+        let second = String(previous.prefix(16))
+        if let counter = UInt16(previous.suffix(4), radix: 16), counter < .max {
+            return second + String(format: "_%04x", Int(counter) + 1)
+        }
+        return try style.parse(second).addingTimeInterval(1).formatted(style) + "_0000"
     }
 }
