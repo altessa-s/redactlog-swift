@@ -110,7 +110,7 @@ As a source dependency:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/altessa-s/redactlog-swift.git", from: "0.10.2"),
+    .package(url: "https://github.com/altessa-s/redactlog-swift.git", from: "0.10.3"),
 ],
 ```
 
