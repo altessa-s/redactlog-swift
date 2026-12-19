@@ -76,11 +76,11 @@ public struct DigestMasker: SecretMasking {
     /// `DigestMasker()` in the process — the installed one and the one behind
     /// `Log.masked` — agrees about what a secret looks like.
     ///
-    /// `nonisolated(unsafe)` because swift-crypto's `SymmetricKey` carries no
-    /// `Sendable` conformance (CryptoKit's does, which is why Apple never needed
-    /// this): the value is immutable and `HMAC` only reads it, so sharing it is
-    /// safe — the compiler is told so here, once, rather than the whole module
-    /// being loosened.
+    /// `nonisolated(unsafe)` because swift-crypto's `SymmetricKey` before 5.0
+    /// carries no `Sendable` conformance (CryptoKit's and 5.0's do, and there
+    /// the compiler calls this unnecessary): the value is immutable and `HMAC`
+    /// only reads it, so sharing it is safe — the compiler is told so here,
+    /// once, rather than the whole module being loosened.
     nonisolated(unsafe) private static let key = SymmetricKey(size: .bits256)
 }
 
